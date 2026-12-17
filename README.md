@@ -1,6 +1,6 @@
 # Decode What Attention Reads: Bias-Matched Decoding of Low-Bit KV Caches
 
-[Paper](paper/bmd-kvcache.pdf) · [Quick start](#quick-start) · [Results](#results) · [Reproducing the results](#reproducing-the-results)
+[Paper](https://www.alphaxiv.org/abs/2612.bias-matched-decoding-kv-caches) · [PDF](paper/bmd-kvcache.pdf) · [DOI](https://doi.org/10.83249/5vww-m906) · [Quick start](#quick-start) · [Results](#results) · [Reproducing the results](#reproducing-the-results)
 
 Bias-matched decoding (BMD) changes how a compressed KV cache is decoded. It divides the coded keys and values by
 the quantizer's gain and subtracts one term from each compressed attention score. It stores nothing, needs no model
@@ -183,14 +183,15 @@ copying its code.
 
 ## Citation
 
-If you use BMD, please cite the paper:
+If you use BMD, please cite the paper ([doi:10.83249/5vww-m906](https://doi.org/10.83249/5vww-m906)):
 
 ```bibtex
 @misc{lex2026bmd,
   title  = {Decode What Attention Reads: Bias-Matched Decoding of Low-Bit {KV} Caches},
   author = {Lex, Vikram},
   year   = {2026},
-  note   = {Preprint},
-  url    = {https://github.com/KarLexAI-Lab/bmd-kvcache}
+  doi    = {10.83249/5vww-m906},
+  url    = {https://www.alphaxiv.org/abs/2612.bias-matched-decoding-kv-caches},
+  note   = {alphaXiv:2612.bias-matched-decoding-kv-caches}
 }
 ```
