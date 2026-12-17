@@ -1,0 +1,8 @@
+codec,bits,role,g,gamma,g_unrounded,gamma_unrounded,obtained,used_in
+SealKV CPTC reference quantizer,4,K,0.99252,0.02063,0.9925214741684604,0.020630899507222467,"Monte Carlo, 32768 Gaussian rows, seed 1234 (gaussian_constants in eval/sealkv_kl_bmd.py, K role of CPTC_K4V2_full_nvfp4)","sealkv/deccor.py G_K[4] and GAMMA_K[4]"
+SealKV CPTC reference quantizer,4,V,0.99252,,,,"the K-role value, reused (the V-role Monte Carlo of CPTC_K4V4_full_nvfp4 gives 0.9926023785629662)","sealkv/deccor.py G_V[4]"
+SealKV CPTC reference quantizer,2,K and V,0.92017,0.31910,0.9201670770562521,0.31910405128696606,"Monte Carlo, 32768 Gaussian rows, seed 1234 (gaussian_constants in eval/sealkv_kl_bmd.py, V role of CPTC_K4V2_full_nvfp4)","sealkv/deccor.py G_K[2], G_V[2] and GAMMA_K[2]"
+SealKV CPTC trellis,3,K and V,0.97142,0.08968,,,"Monte Carlo, 8192 Gaussian rows, exact reference Viterbi search (script not included; no 3-bit result in the paper)","sealkv/deccor.py G_K[3], G_V[3] and GAMMA_K[3] (reference engine only)"
+SealKV served codec (sealkv_exact_k4),4,K and V,0.99260,0.02064,0.9926005284846952,0.020641598819887842,"Monte Carlo, 32768 Gaussian rows, seed 1234, computed at run time by eval/sealkv_kl_bmd.py","eval/sealkv_kl_bmd.py only"
+MSE-clipped uniform INT2 (the paper's own cache),2,K,0.881,0.1360,,,"closed form from Max (1960): MSE 0.1188 at step 0.9957; gamma = MSE / (g step^2)","the paper's PG19 experiments (code not included)"
+MSE-clipped uniform INT2 (the paper's own cache),2,V,0.8812,,,,"closed form: g = 1 - 0.1188","the paper's PG19 experiments (code not included)"

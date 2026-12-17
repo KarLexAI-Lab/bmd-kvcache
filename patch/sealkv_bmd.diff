@@ -1,0 +1,965 @@
+diff --git a/NOTICE b/NOTICE
+index eccc5f1..967332c 100644
+--- a/NOTICE
++++ b/NOTICE
+@@ -16,3 +16,13 @@ None of these projects ships a NOTICE file of its own.
+ Files derived from MIT-licensed projects (LongBench, lm-evaluation-harness, the Qwen2.5-Math evaluation code,
+ simple-evals, SWE-bench, tau2-bench) keep their MIT copyright and permission notices in their headers; see
+ THIRD_PARTY.md for the complete list of vendored, derived and fetched components.
++
++Changes by KarLex AI, Inc. in this copy (not part of SealKV commit 37c72bb1), December 2026: bias-matched decoding (BMD), a
++zero-bit decoder correction, off by default and switched on by SEALKV_DECCOR=1 (see sealkv/deccor.py). Changed: sealkv/trellis.py, sealkv/codec3.py,
++sealkv/kernels/_build.py, sealkv/kernels/encoders.py, sealkv/kernels/k4v4.py, sealkv/kernels/k4v2.py,
++sealkv/kernels/k2v2.py, sealkv/csrc/encode_k4.cu, sealkv/csrc/encode_2bit.cu, sealkv/csrc/k4v4_decode.cu,
++sealkv/csrc/k4v2_decode.cu, sealkv/csrc/k2v2_decode.cu. Added: sealkv/deccor.py, tests/test_deccor.py,
++scripts/deccor_offident.py.
++Also changed (same switch): sealkv_hf/block_codec.py (optional payload gain and step output) and
++sealkv_hf/vllm_stream.py (with SEALKV_DECCOR=1: payload / g on sealing, per-slot K step^2, and an eager fp32
++attention with the per-key logit term; vllm_stream.py keeps its vLLM Apache-2.0 header).
+diff --git a/scripts/deccor_offident.py b/scripts/deccor_offident.py
+new file mode 100644
+index 0000000..1ae89d7
+--- /dev/null
++++ b/scripts/deccor_offident.py
+@@ -0,0 +1,100 @@
++# Copyright 2026 KarLex AI, Inc. Licensed under the Apache License, Version 2.0.
++# Added file (not in SealKV commit 37c72bb1): off-path identity check of the zero-bit decoder correction.
++"""With SEALKV_DECCOR unset, this tree's decode kernels and encoders give bit-identical outputs to the
++UNMODIFIED sources of SealKV commit 37c72bb1 (read from ``--official``, compiled here under other
++extension names into this process's TORCH_EXTENSIONS_DIR; the official tree and its cache are not touched).
++
++Usage (needs a GPU):  python scripts/deccor_offident.py --official /path/to/unmodified/sealkv
++"""
++from __future__ import annotations
++
++import argparse
++import os
++import sys
++
++import torch
++
++assert os.environ.get("SEALKV_DECCOR", "") in ("", "0"), "run with the correction OFF"
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, ROOT)
++
++from sealkv import codebook as cb_mod  # noqa: E402
++from sealkv.kernels import _build, encoders, k2v2, k4v2, k4v4  # noqa: E402
++from tests import _builders as tb  # noqa: E402
++from tests import test_kernel_k2v2 as t22  # noqa: E402
++from tests import test_kernel_k4v2 as t42  # noqa: E402
++
++
++def official_ext(official, fname, name, defs_env):
++    src = os.path.join(official, "sealkv", "csrc", fname)
++    return _build.load_extension(name=name + "_official37c72bb1", sources=[src], defs_env=defs_env)
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--official", required=True)
++    args = ap.parse_args()
++    cb = cb_mod.load_codebook().to("cuda").contiguous()
++    n = bad = 0
++
++    def check(tag, x, y):
++        nonlocal n, bad
++        same = torch.equal(x, y)
++        n += 1
++        bad += 0 if same else 1
++        print(f"{'SAME' if same else 'DIFF'} {tag}", flush=True)
++
++    # ---- decode kernels: swap the loaded extension for the official build, same inputs
++    for name, mod_py, tmod, fname, env in (("k4v4", k4v4, tb, "k4v4_decode.cu", "SEALKV_K4V4_DEFS"),
++                                           ("k4v2", k4v2, t42, "k4v2_decode.cu", "SEALKV_K4V2_DEFS"),
++                                           ("k2v2", k2v2, t22, "k2v2_decode.cu", "SEALKV_K2V2_DEFS")):
++        ours = mod_py.module()
++        offi = official_ext(args.official, fname, f"sealkv_{name}_decode", env)
++        for SM, B, Hq, seed in ((32, 4, 32, 1), (640, 2, 32, 2), (2048, 2, 32, 3), (2048, 1, 64, 4), (16000, 1, 32, 5)):
++            a = tmod.build(cb, B, SM, Hq=Hq, seed=seed)
++            for bal in (False, True):
++                mod_py._mod = ours
++                o1 = tmod.run(a, cb, balanced=bal).clone()
++                mod_py._mod = offi
++                o2 = tmod.run(a, cb, balanced=bal).clone()
++                mod_py._mod = ours
++                check(f"{name} SM={SM} B={B} Hq={Hq} balanced={bal}", o1, o2)
++
++    # ---- encoders: fused seal entry points, codes and scales
++    g = torch.Generator("cpu").manual_seed(9)
++    x = (torch.randn(1024, 128, generator=g) * (0.2 + torch.rand(1024, 1, generator=g) * 3)).cuda().contiguous()
++    std = x.std(dim=-1, unbiased=False).clamp_min(1e-12)
++    ours4, ours2 = encoders.module(), encoders.module2()
++    off4 = official_ext(args.official, "encode_k4.cu", "sealkv_encode_k4", "SEALKV_ENC_K4_DEFS")
++    off2 = official_ext(args.official, "encode_2bit.cu", "sealkv_encode_2bit", "SEALKV_ENC_2BIT_DEFS")
++    cb16, cbw = encoders.codebook(cb)
++    for ctx in (64, -32):
++        outs = []
++        for m in (ours4, off4):
++            c = torch.empty(1024, 16, dtype=torch.int32, device="cuda")
++            s = torch.empty(1024, dtype=torch.bfloat16, device="cuda")
++            m.seal_encode_into(x, std, cb16, cbw, c, s, 1024, 1024, 4, 16, ctx)
++            kc, vc = torch.empty(512, 16, dtype=torch.int32, device="cuda"), torch.empty(512, 16, dtype=torch.int32, device="cuda")
++            ks, vs = torch.empty(512, dtype=torch.bfloat16, device="cuda"), torch.empty(512, dtype=torch.bfloat16, device="cuda")
++            m.seal_encode_kv(x, std, cb16, cbw, kc, ks, vc, vs, 512, 512, 4, 16, ctx)
++            outs.append((c, s, kc, ks, vc, vs))
++        for i, nm in enumerate(("codes", "scale", "kv.kc", "kv.ks", "kv.vc", "kv.vs")):
++            check(f"encode_k4 ctx={ctx} {nm}", outs[0][i], outs[1][i])
++    cbw2, vperm = encoders.codebook2(cb)
++    for ctx in (64, -64):
++        for layout in (0, 1):
++            outs = []
++            for m in (ours2, off2):
++                c = torch.empty(1024, 8, dtype=torch.int32, device="cuda")
++                s = torch.empty(1024, dtype=torch.bfloat16, device="cuda")
++                m.seal2_encode_into(x, std, cbw2, vperm, c, s, 1024, 1024, layout, 16, ctx)
++                outs.append((c, s))
++            check(f"encode_2bit ctx={ctx} layout={layout} codes", outs[0][0], outs[1][0])
++            check(f"encode_2bit ctx={ctx} layout={layout} scale", outs[0][1], outs[1][1])
++    print(f"bit-identical {n - bad}/{n}")
++    sys.exit(1 if bad else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/sealkv/codec3.py b/sealkv/codec3.py
+index 023f582..477519e 100644
+--- a/sealkv/codec3.py
++++ b/sealkv/codec3.py
+@@ -1,3 +1,4 @@
++# Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ """SealKV K2V2 codec: K and V both coded at 2 bits/value on the same L=10 trellis and codebook,
+ with the same INT4 per-channel block mean and per-token bf16 residual scale. Each (token, head)
+ takes 8 int32 words for K and 8 for V: 77 B/token/head, against 109 for K4V2 and 141 for K4V4.
+@@ -115,4 +116,7 @@ def encode_symbols_2bit(x: torch.Tensor, codebook_bf16: torch.Tensor):
+     # which is not safe inside CUDA-graph capture.
+     cb = trellis._fp16_codebook(codebook_bf16.to(xn.device))
+     sym = trellis.quantize(xn, cb, K=KBITS, T=D)
++    from sealkv import deccor  # zero-bit decoder correction (off by default): bf16(std / (2 g)) when on
++    if deccor.enabled():
++        return sym.reshape(*orig[:-1], D), deccor.scale_from_std(std, KBITS).to(torch.bfloat16).reshape(orig[:-1])
+     return sym.reshape(*orig[:-1], D), (std / 2.0).to(torch.bfloat16).reshape(orig[:-1])
+diff --git a/sealkv/csrc/encode_2bit.cu b/sealkv/csrc/encode_2bit.cu
+index 7ced5f9..a997ed2 100644
+--- a/sealkv/csrc/encode_2bit.cu
++++ b/sealkv/csrc/encode_2bit.cu
+@@ -1,3 +1,4 @@
++// Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ // SealKV 2-bit prefill encoder for the CPTC trellis (L=10, K=2, T=128: 256 states x 4 predecessors, the same
+ // 1024-entry codebook as K=4). The two-pass search (ctx 64) is bit-exact with the reference Viterbi search. The
+ // encoder also fuses the residual normalisation (sf = 2/std, xn = fp16(x * sf), scale = bf16(std/2)) and the K2
+@@ -108,7 +109,11 @@ viterbi2_kernel(const __half* __restrict__ W, const float* __restrict__ X, const
+             __half2 hi = __halves2half2(__float2half_rn(v.z * sf), __float2half_rn(v.w * sf));
+             uint2 pk; pk.x = h2u(lo); pk.y = h2u(hi);
+             reinterpret_cast<uint2*>(Wr)[lane] = pk;
++#ifdef SEALKV_DECCOR  // zero-bit decoder correction (sealkv/deccor.py): bf16(std / (2 g)); KNAT = the K role
++            if (lane == 0) scale_out[static_cast<size_t>(row / rin) * rout + (row % rin)] = __float2bfloat16_rn(sd * (KNAT ? SEALKV_DC_INV2G_K : SEALKV_DC_INV2G_V));
++#else
+             if (lane == 0) scale_out[static_cast<size_t>(row / rin) * rout + (row % rin)] = __float2bfloat16_rn(sd / 2.0f);
++#endif
+         } else {
+             reinterpret_cast<uint2*>(Wr)[lane] = reinterpret_cast<const uint2*>(W + static_cast<size_t>(row) * T)[lane];
+         }
+@@ -259,7 +264,11 @@ cva2_kernel(const __half* __restrict__ W, const float* __restrict__ X, const flo
+             __half2 hi = __halves2half2(__float2half_rn(v.z * sf), __float2half_rn(v.w * sf));
+             uint2 pk; pk.x = h2u(lo); pk.y = h2u(hi);
+             reinterpret_cast<uint2*>(Wr)[lane] = pk;
++#ifdef SEALKV_DECCOR  // zero-bit decoder correction (sealkv/deccor.py): bf16(std / (2 g)); KNAT = the K role
++            if (lane == 0) scale_out[static_cast<size_t>(row / rin) * rout + (row % rin)] = __float2bfloat16_rn(sd * (KNAT ? SEALKV_DC_INV2G_K : SEALKV_DC_INV2G_V));
++#else
+             if (lane == 0) scale_out[static_cast<size_t>(row / rin) * rout + (row % rin)] = __float2bfloat16_rn(sd / 2.0f);
++#endif
+         } else {
+             reinterpret_cast<uint2*>(Wr)[lane] = reinterpret_cast<const uint2*>(W + static_cast<size_t>(row) * T)[lane];
+         }
+diff --git a/sealkv/csrc/encode_k4.cu b/sealkv/csrc/encode_k4.cu
+index 0c116ac..ee17c4f 100644
+--- a/sealkv/csrc/encode_k4.cu
++++ b/sealkv/csrc/encode_k4.cu
+@@ -1,3 +1,4 @@
++// Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ // SealKV 4-bit prefill encoder for the CPTC trellis (L=10, K=4, T=128). It is a bit-exact CUDA replacement for the
+ // Triton `quantize` of the reference CPTC code. It also has a one-pass tail-biting encoder (selected by ctx < 0),
+ // a single-launch K and V entry point, and a fused block-mean prologue.
+@@ -133,7 +134,11 @@ viterbi_kernel(const __half* __restrict__ W, const float* __restrict__ X, const
+             __half2 hi = __halves2half2(__float2half_rn(v.z * sf), __float2half_rn(v.w * sf));
+             uint2 pk; pk.x = *reinterpret_cast<uint32_t*>(&lo); pk.y = *reinterpret_cast<uint32_t*>(&hi);
+             reinterpret_cast<uint2*>(Wr)[lane] = pk;
++#ifdef SEALKV_DECCOR  // zero-bit decoder correction (sealkv/deccor.py): bf16(std / (2 g)); K rows (the first R1) and V rows
++            if (lane == 0) scale_out[static_cast<size_t>(row / rin) * rout + (row % rin)] = __float2bfloat16_rn(sd * (second ? SEALKV_DC_INV2G_V : SEALKV_DC_INV2G_K));
++#else
+             if (lane == 0) scale_out[static_cast<size_t>(row / rin) * rout + (row % rin)] = __float2bfloat16_rn(sd / 2.0f);
++#endif
+         } else {
+             reinterpret_cast<uint2*>(Wr)[lane] = reinterpret_cast<const uint2*>(W + static_cast<size_t>(grow) * T)[lane];
+         }
+@@ -294,7 +299,11 @@ cva_kernel(const __half* __restrict__ W, const float* __restrict__ X, const floa
+             __half2 hi = __halves2half2(__float2half_rn(v.z * sf), __float2half_rn(v.w * sf));
+             uint2 pk; pk.x = *reinterpret_cast<uint32_t*>(&lo); pk.y = *reinterpret_cast<uint32_t*>(&hi);
+             reinterpret_cast<uint2*>(Wr)[lane] = pk;
++#ifdef SEALKV_DECCOR  // zero-bit decoder correction (sealkv/deccor.py): bf16(std / (2 g)); K rows (the first R1) and V rows
++            if (lane == 0) scale_out[static_cast<size_t>(row / rin) * rout + (row % rin)] = __float2bfloat16_rn(sd * (second ? SEALKV_DC_INV2G_V : SEALKV_DC_INV2G_K));
++#else
+             if (lane == 0) scale_out[static_cast<size_t>(row / rin) * rout + (row % rin)] = __float2bfloat16_rn(sd / 2.0f);
++#endif
+         } else {
+             reinterpret_cast<uint2*>(Wr)[lane] = reinterpret_cast<const uint2*>(W + static_cast<size_t>(grow) * T)[lane];
+         }
+diff --git a/sealkv/csrc/k2v2_decode.cu b/sealkv/csrc/k2v2_decode.cu
+index f3e7b5a..2c02fcd 100644
+--- a/sealkv/csrc/k2v2_decode.cu
++++ b/sealkv/csrc/k2v2_decode.cu
+@@ -1,3 +1,4 @@
++// Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ #include <cstdlib>
+ #include <algorithm>
+ // SealKV fused decode-attention kernel (K2V2 width): both K and V are coded at two bits per value instead of four.
+@@ -745,6 +746,10 @@ __global__ __launch_bounds__(32 * NWARP, 1) void sealkv_decode_kernel(
+   // 128 * sum(q) plus the -8 of (u - 8) folded in: 136 * sum(q), with sum(q) over
+   // the bf16 q the mma sees. The quad's four lanes each hold 32 dims.
+   float k136;
++#ifdef SEALKV_DECCOR
++  // zero-bit decoder correction (sealkv/deccor.py): qcorr = -0.5 sm_scale gamma g^2 ||q_row||^2, pre-scale units
++  float qcorr;
++#endif
+   {
+     float sq = 0.f;
+ #pragma unroll
+@@ -753,6 +758,19 @@ __global__ __launch_bounds__(32 * NWARP, 1) void sealkv_decode_kernel(
+       for (int w = 0; w < 4; ++w)
+         sq += bf16lo_f32(qc[i][w]) + bf16hi_f32(qc[i][w]);
+     k136 = 136.f * rsum(sq);
++#ifdef SEALKV_DECCOR
++    {
++      float sq2 = 0.f;
++#pragma unroll
++      for (int i = 0; i < 4; ++i)
++#pragma unroll
++        for (int w = 0; w < 4; ++w) {
++          const float lo2 = bf16lo_f32(qc[i][w]), hi2 = bf16hi_f32(qc[i][w]);
++          sq2 = fmaf(lo2, lo2, fmaf(hi2, hi2, sq2));
++        }
++      qcorr = -(qk_scale * SEALKV_DC_QCOEF) * rsum(sq2);
++    }
++#endif
+   }
+ 
+   // The quantized tensors cover only the middle SM = S - 384 tokens; the dense head and tail rows are 128 head dims of
+@@ -1084,8 +1102,13 @@ __global__ __launch_bounds__(32 * NWARP, 1) void sealkv_decode_kernel(
+       for (int t = 0; t < NT; ++t) {
+         const float2 s = __bfloat1622float2(s_ks[(8 * t + 2 * wsel) >> 1]);
+         const float md = mdot[NB == 2 ? (t >> 1) : 0];
++#ifdef SEALKV_DECCOR  // minus a_h s_t^2 per sealed key (s = the stored scale, holding 1/g)
++        qk[t][0] = fmaf(qcorr, s.x * s.x, fmaf(qk[t][0], s.x, md));
++        qk[t][1] = fmaf(qcorr, s.y * s.y, fmaf(qk[t][1], s.y, md));
++#else
+         qk[t][0] = fmaf(qk[t][0], s.x, md);
+         qk[t][1] = fmaf(qk[t][1], s.y, md);
++#endif
+       }
+       cur = (cur + 1) % NSTAGE;
+     } else {
+diff --git a/sealkv/csrc/k4v2_decode.cu b/sealkv/csrc/k4v2_decode.cu
+index b121ea8..f46bdb0 100644
+--- a/sealkv/csrc/k4v2_decode.cu
++++ b/sealkv/csrc/k4v2_decode.cu
+@@ -1,3 +1,4 @@
++// Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ #include <cstdlib>
+ #include <algorithm>
+ // SealKV fused decode-attention kernel (K4V2 width): K stays 4-bit, V is coded at two bits per value instead of
+@@ -786,6 +787,10 @@ __global__ __launch_bounds__(32 * NWARP, 1) void sealkv_decode_kernel(
+   // 128 * sum(q) plus the -8 of (u - 8) folded in: 136 * sum(q), with sum(q) over
+   // the bf16 q the mma sees. The quad's four lanes each hold 32 dims.
+   float k136;
++#ifdef SEALKV_DECCOR
++  // zero-bit decoder correction (sealkv/deccor.py): qcorr = -0.5 sm_scale gamma g^2 ||q_row||^2, pre-scale units
++  float qcorr;
++#endif
+   {
+     float sq = 0.f;
+ #pragma unroll
+@@ -794,6 +799,19 @@ __global__ __launch_bounds__(32 * NWARP, 1) void sealkv_decode_kernel(
+       for (int w = 0; w < 4; ++w)
+         sq += bf16lo_f32(qc[i][w]) + bf16hi_f32(qc[i][w]);
+     k136 = 136.f * rsum(sq);
++#ifdef SEALKV_DECCOR
++    {
++      float sq2 = 0.f;
++#pragma unroll
++      for (int i = 0; i < 4; ++i)
++#pragma unroll
++        for (int w = 0; w < 4; ++w) {
++          const float lo2 = bf16lo_f32(qc[i][w]), hi2 = bf16hi_f32(qc[i][w]);
++          sq2 = fmaf(lo2, lo2, fmaf(hi2, hi2, sq2));
++        }
++      qcorr = -(qk_scale * SEALKV_DC_QCOEF) * rsum(sq2);
++    }
++#endif
+   }
+ 
+   // The quantized tensors cover only the middle SM = S - 384 tokens; the dense head and tail rows are 128 head dims of
+@@ -1101,8 +1119,13 @@ __global__ __launch_bounds__(32 * NWARP, 1) void sealkv_decode_kernel(
+       for (int t = 0; t < NT; ++t) {
+         const float2 s = __bfloat1622float2(s_ks[(8 * t + 2 * wsel) >> 1]);
+         const float md = mdot[NB == 2 ? (t >> 1) : 0];
++#ifdef SEALKV_DECCOR  // minus a_h s_t^2 per sealed key (s = the stored scale, holding 1/g)
++        qk[t][0] = fmaf(qcorr, s.x * s.x, fmaf(qk[t][0], s.x, md));
++        qk[t][1] = fmaf(qcorr, s.y * s.y, fmaf(qk[t][1], s.y, md));
++#else
+         qk[t][0] = fmaf(qk[t][0], s.x, md);
+         qk[t][1] = fmaf(qk[t][1], s.y, md);
++#endif
+       }
+       cur = (cur + 1) % NSTAGE;
+     } else {
+diff --git a/sealkv/csrc/k4v4_decode.cu b/sealkv/csrc/k4v4_decode.cu
+index d438083..dd26b23 100644
+--- a/sealkv/csrc/k4v4_decode.cu
++++ b/sealkv/csrc/k4v4_decode.cu
+@@ -1,3 +1,4 @@
++// Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ #include <cstdlib>
+ #include <algorithm>
+ // SealKV fused decode-attention kernel (K4V4 width): both K and V are 4-bit trellis-coded.
+@@ -740,6 +741,10 @@ __global__ __launch_bounds__(32 * NWARP, 1) void sealkv_decode_kernel(
+   // 128 * sum(q) plus the -8 of (u - 8) folded in: 136 * sum(q), with sum(q) over
+   // the bf16 q the mma sees. The quad's four lanes each hold 32 dims.
+   float k136;
++#ifdef SEALKV_DECCOR
++  // zero-bit decoder correction (sealkv/deccor.py): qcorr = -0.5 sm_scale gamma g^2 ||q_row||^2, pre-scale units
++  float qcorr;
++#endif
+   {
+     float sq = 0.f;
+ #pragma unroll
+@@ -748,6 +753,19 @@ __global__ __launch_bounds__(32 * NWARP, 1) void sealkv_decode_kernel(
+       for (int w = 0; w < 4; ++w)
+         sq += bf16lo_f32(qc[i][w]) + bf16hi_f32(qc[i][w]);
+     k136 = 136.f * rsum(sq);
++#ifdef SEALKV_DECCOR
++    {
++      float sq2 = 0.f;
++#pragma unroll
++      for (int i = 0; i < 4; ++i)
++#pragma unroll
++        for (int w = 0; w < 4; ++w) {
++          const float lo2 = bf16lo_f32(qc[i][w]), hi2 = bf16hi_f32(qc[i][w]);
++          sq2 = fmaf(lo2, lo2, fmaf(hi2, hi2, sq2));
++        }
++      qcorr = -(qk_scale * SEALKV_DC_QCOEF) * rsum(sq2);
++    }
++#endif
+   }
+ 
+ // The quantized tensors cover only the middle SM = S - 384 tokens; the dense head and tail rows are 128 head dims of
+@@ -1040,8 +1058,13 @@ __global__ __launch_bounds__(32 * NWARP, 1) void sealkv_decode_kernel(
+       for (int t = 0; t < NT; ++t) {
+         const float2 s = __bfloat1622float2(s_ks[(8 * t + 2 * wsel) >> 1]);
+         const float md = mdot[NB == 2 ? (t >> 1) : 0];
++#ifdef SEALKV_DECCOR  // minus a_h s_t^2 per sealed key (s = the stored scale, holding 1/g)
++        qk[t][0] = fmaf(qcorr, s.x * s.x, fmaf(qk[t][0], s.x, md));
++        qk[t][1] = fmaf(qcorr, s.y * s.y, fmaf(qk[t][1], s.y, md));
++#else
+         qk[t][0] = fmaf(qk[t][0], s.x, md);
+         qk[t][1] = fmaf(qk[t][1], s.y, md);
++#endif
+       }
+       cur = (cur + 1) % NSTAGE;
+     } else {
+diff --git a/sealkv/deccor.py b/sealkv/deccor.py
+new file mode 100644
+index 0000000..faec205
+--- /dev/null
++++ b/sealkv/deccor.py
+@@ -0,0 +1,82 @@
++# Copyright 2026 KarLex AI, Inc. Licensed under the Apache License, Version 2.0.
++# Added file (not in SealKV commit 37c72bb1): the zero-bit decoder correction switch and constants.
++"""Zero-bit decoder correction (off by default).
++
++``SEALKV_DECCOR=1`` turns it on for the whole process (read when a kernel extension is first built or
++loaded, and at each Python encode call). With it off, every code path, extension name and compile flag
++is the one of SealKV commit 37c72bb1.
++
++With it on:
++  * every residual encoder stores ``bf16(std / (2 g))`` instead of ``bf16(std / 2)`` (the payload
++    reconstruction is divided by the codec's gain ``g``; the codes and the INT4 block means are unchanged);
++  * the fused decode kernels subtract ``0.5 c^2 gamma g^2 ||q_h||^2 s_t^2`` from each sealed-key logit
++    (``c`` = sm_scale, ``s_t`` = the stored K scale, which already holds the 1/g, so ``g^2`` undoes it);
++    the dense head and ring are untouched.
++
++Constants are the codec's own, measured on N(0, 1) rows: 4-bit g 0.99252, gamma 0.02063;
++2-bit g 0.92017, gamma 0.31910. 3-bit (hf engine only, K3V3): g 0.97142, gamma 0.08968, measured on
++8192 rows with the exact reference Viterbi search (the same measurement gives the 2- and 4-bit values within 0.1%).
++Separate K and V gains are kept (equal at the same width).
++"""
++from __future__ import annotations
++
++import struct
++
++from .kernels import _env
++
++G_K = {4: 0.99252, 2: 0.92017, 3: 0.97142}
++G_V = {4: 0.99252, 2: 0.92017, 3: 0.97142}
++GAMMA_K = {4: 0.02063, 2: 0.31910, 3: 0.08968}
++LOG2E = 1.4426950408889634
++
++
++def enabled() -> bool:
++    return _env.flag("SEALKV_DECCOR", False)
++
++
++def _f32(x: float) -> float:
++    return struct.unpack("f", struct.pack("f", x))[0]
++
++
++def inv2g_k(bits: int) -> float:
++    """fp32 value of 1 / (2 g_K): the encoder's scale multiplier (std * inv2g, an fp32 multiply)."""
++    return _f32(1.0 / (2.0 * G_K[bits]))
++
++
++def inv2g_v(bits: int) -> float:
++    return _f32(1.0 / (2.0 * G_V[bits]))
++
++
++def qcoef_k(bits: int) -> float:
++    """fp32 value of 0.5 gamma g^2 / log2(e); in the kernel qcorr = -(qk_scale * qcoef) * ||q||^2 with
++    qk_scale = sm_scale * log2(e), i.e. -0.5 sm_scale gamma g^2 ||q||^2 in pre-scale logit units."""
++    return _f32(0.5 * GAMMA_K[bits] * G_K[bits] ** 2 / LOG2E)
++
++
++def _lit(x: float) -> str:
++    return repr(x) + "f"
++
++
++def suffix() -> str:
++    """Extension-name suffix: a corrected build never shares a cache entry with the official one."""
++    return "_deccor" if enabled() else ""
++
++
++def decode_flags(kbits: int) -> list:
++    if not enabled():
++        return []
++    return ["-DSEALKV_DECCOR", f"-DSEALKV_DC_QCOEF={_lit(qcoef_k(kbits))}"]
++
++
++def encoder_flags(bits: int) -> list:
++    if not enabled():
++        return []
++    return ["-DSEALKV_DECCOR", f"-DSEALKV_DC_INV2G_K={_lit(inv2g_k(bits))}",
++            f"-DSEALKV_DC_INV2G_V={_lit(inv2g_v(bits))}"]
++
++
++def scale_from_std(std, bits: int, role: str = "k"):
++    """The stored per-token scale (fp32, before the bf16 cast) the Python encoders write."""
++    if not enabled():
++        return std / 2.0
++    return std * (inv2g_k(bits) if role == "k" else inv2g_v(bits))
+diff --git a/sealkv/kernels/_build.py b/sealkv/kernels/_build.py
+index 64493db..89c68de 100644
+--- a/sealkv/kernels/_build.py
++++ b/sealkv/kernels/_build.py
+@@ -1,3 +1,4 @@
++# Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ """JIT build helper shared by the decode-kernel loaders and the prefill encoder loader: the
+ build-cache directory, the host-compiler check, and the nvcc and host flags.
+ 
+@@ -114,7 +115,7 @@ def _check_matching_cuda() -> None:
+         )
+ 
+ 
+-def load_extension(name: str, sources: Sequence[str], defs_env: str):
++def load_extension(name: str, sources: Sequence[str], defs_env: str, extra_cuda_flags: Sequence[str] = ()):
+     """Compiles (or returns the already-cached) JIT extension ``name`` from ``sources``.
+ 
+     ``defs_env`` names the environment variable (``SEALKV_K4V4_DEFS``,
+@@ -134,6 +135,7 @@ def load_extension(name: str, sources: Sequence[str], defs_env: str):
+         f"-ccbin={ccbin}",
+     ]
+     cuda_flags += os.environ.get(defs_env, "").split()
++    cuda_flags += list(extra_cuda_flags)  # zero-bit decoder correction (sealkv/deccor.py); empty when off
+     return load(
+         name=name,
+         sources=list(sources),
+diff --git a/sealkv/kernels/encoders.py b/sealkv/kernels/encoders.py
+index bd6664b..c0e2da9 100644
+--- a/sealkv/kernels/encoders.py
++++ b/sealkv/kernels/encoders.py
+@@ -1,3 +1,4 @@
++# Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ """Prefill Viterbi encoders for K=4 and K=2 (L=10, T=128): the CUDA Viterbi quantize, the fused
+ per-token normalise+encode+pack entry points used by the prefill seal, and the INT4 block-mean
+ prologue.
+@@ -17,6 +18,7 @@ from typing import Tuple
+ import torch
+ 
+ from . import _build
++from .. import deccor
+ 
+ # ---------------------------------------------------------------------------------- ctx values
+ # Accepted ctx values. ctx=64 is the two-pass tail-biting search; a negative ctx = -E selects
+@@ -75,9 +77,10 @@ def module():
+     global _mod
+     if _mod is None:
+         _mod = _build.load_extension(
+-            name="sealkv_encode_k4",
++            name="sealkv_encode_k4" + deccor.suffix(),
+             sources=[_build.csrc_path("encode_k4.cu")],
+             defs_env="SEALKV_ENC_K4_DEFS",
++            extra_cuda_flags=deccor.encoder_flags(4),  # zero-bit decoder correction (off: empty)
+         )
+     module2()
+     return _mod
+@@ -89,9 +92,10 @@ def module2():
+     global _mod2
+     if _mod2 is None:
+         _mod2 = _build.load_extension(
+-            name="sealkv_encode_2bit",
++            name="sealkv_encode_2bit" + deccor.suffix(),
+             sources=[_build.csrc_path("encode_2bit.cu")],
+             defs_env="SEALKV_ENC_2BIT_DEFS",
++            extra_cuda_flags=deccor.encoder_flags(2),  # zero-bit decoder correction (off: empty)
+         )
+     return _mod2
+ 
+diff --git a/sealkv/kernels/k2v2.py b/sealkv/kernels/k2v2.py
+index 8323510..4119c01 100644
+--- a/sealkv/kernels/k2v2.py
++++ b/sealkv/kernels/k2v2.py
+@@ -1,3 +1,4 @@
++# Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ """K2V2 fused decode loader: a rotated-basis bf16 sink[128] + ring[256] + a sealed middle
+ whose K and V residuals are both 2-bit trellis codes (8 int32 words/token each) on the same
+ L=10 codebook, with the same INT4 per-channel block mean as K4V4. The mechanism is shared
+@@ -23,6 +24,7 @@ from __future__ import annotations
+ import torch
+ 
+ from . import _build, _env
++from .. import deccor
+ 
+ HEAD_TOK = 128
+ TAIL_TOK = 256
+@@ -42,9 +44,10 @@ def module():
+     _env.check_reduce_wide()
+     if _mod is None:
+         _mod = _build.load_extension(
+-            name="sealkv_k2v2_decode",
++            name="sealkv_k2v2_decode" + deccor.suffix(),  # zero-bit decoder correction: own cache entry when on
+             sources=[_build.csrc_path("k2v2_decode.cu")],
+             defs_env="SEALKV_K2V2_DEFS",
++            extra_cuda_flags=deccor.decode_flags(2),
+         )
+     if not _base_checked:
+         base = _mod.sealkv_base_ok()
+diff --git a/sealkv/kernels/k4v2.py b/sealkv/kernels/k4v2.py
+index 6a77862..d3c297b 100644
+--- a/sealkv/kernels/k4v2.py
++++ b/sealkv/kernels/k4v2.py
+@@ -1,3 +1,4 @@
++# Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ """K4V2 fused decode loader: a rotated-basis bf16 sink[128] + ring[256] + a sealed middle
+ whose K residual is 4-bit trellis codes (16 int32 words/token) and whose V residual is 2-bit
+ trellis codes (8 words/token), both on the same L=10 codebook, with the same INT4
+@@ -23,6 +24,7 @@ from __future__ import annotations
+ import torch
+ 
+ from . import _build, _env
++from .. import deccor
+ 
+ HEAD_TOK = 128
+ TAIL_TOK = 256
+@@ -41,9 +43,10 @@ def module():
+     _env.check_reduce_wide()
+     if _mod is None:
+         _mod = _build.load_extension(
+-            name="sealkv_k4v2_decode",
++            name="sealkv_k4v2_decode" + deccor.suffix(),  # zero-bit decoder correction: own cache entry when on
+             sources=[_build.csrc_path("k4v2_decode.cu")],
+             defs_env="SEALKV_K4V2_DEFS",
++            extra_cuda_flags=deccor.decode_flags(4),
+         )
+     if not _base_checked:
+         base = _mod.sealkv_base_ok()
+diff --git a/sealkv/kernels/k4v4.py b/sealkv/kernels/k4v4.py
+index b78ba64..0323a04 100644
+--- a/sealkv/kernels/k4v4.py
++++ b/sealkv/kernels/k4v4.py
+@@ -1,3 +1,4 @@
++# Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ """K4V4 fused decode loader: a rotated-basis bf16 head[128] + tail[256] + a sealed middle
+ whose K and V residuals are both 4-bit trellis codes on the shared L=10 codebook, with one
+ online softmax over all three segments in a single kernel launch
+@@ -24,6 +25,7 @@ from __future__ import annotations
+ import torch
+ 
+ from . import _build, _env
++from .. import deccor
+ 
+ HEAD_TOK = 128
+ TAIL_TOK = 256
+@@ -44,9 +46,10 @@ def module():
+     _env.check_reduce_wide()
+     if _mod is None:
+         _mod = _build.load_extension(
+-            name="sealkv_k4v4_decode",
++            name="sealkv_k4v4_decode" + deccor.suffix(),  # zero-bit decoder correction: own cache entry when on
+             sources=[_build.csrc_path("k4v4_decode.cu")],
+             defs_env="SEALKV_K4V4_DEFS",
++            extra_cuda_flags=deccor.decode_flags(4),
+         )
+     if not _base_checked:
+         base = _mod.sealkv_base_ok()
+diff --git a/sealkv/trellis.py b/sealkv/trellis.py
+index fe7f3d2..e418ab1 100644
+--- a/sealkv/trellis.py
++++ b/sealkv/trellis.py
+@@ -1,3 +1,4 @@
++# Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ """Trellis front end: picks the Viterbi encoder implementation, and provides the two residual
+ encoders the codecs call (std-normalize, Viterbi, bf16 scale).
+ 
+@@ -134,7 +135,9 @@ def _naive_encode(x: torch.Tensor, codebook_bf16: torch.Tensor, K: int, T: int,
+     cb = _fp16_codebook(codebook_bf16.to(xn.device))
+     sym = quantize(xn, cb, K=K, T=T)                       # [N, T] uint8
+     codes = pack_fn(sym).reshape(*orig_shape[:-1], -1)
+-    scale = (std / 2.0).to(torch.bfloat16).reshape(orig_shape[:-1])
++    from . import deccor  # zero-bit decoder correction (off by default): bf16(std / (2 g)) when on
++    scale = deccor.scale_from_std(std, K).to(torch.bfloat16).reshape(orig_shape[:-1]) if deccor.enabled() \
++        else (std / 2.0).to(torch.bfloat16).reshape(orig_shape[:-1])
+     return codes, scale
+ 
+ 
+diff --git a/sealkv_hf/block_codec.py b/sealkv_hf/block_codec.py
+index 81d2527..6351e93 100644
+--- a/sealkv_hf/block_codec.py
++++ b/sealkv_hf/block_codec.py
+@@ -1,3 +1,4 @@
++# Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ """Trellis quantization of one already-rotated block of K or V (simulated).
+ 
+ ``_cptc_block_rotated`` does the round trip and returns dequantized values in the rotated
+@@ -72,7 +73,8 @@ def encode_symbols(quantizer: TrellisQuantizer, base: torch.Tensor) -> torch.Ten
+ 
+ def _cptc_block_rotated(quantizer: TrellisQuantizer, X_h: torch.Tensor, block_mean: bool,
+                         mean_fmt: str = "fp32",
+-                        external_mean: Optional[torch.Tensor] = None) -> torch.Tensor:
++                        external_mean: Optional[torch.Tensor] = None,
++                        gain: Optional[float] = None, return_step: bool = False):
+     """CPTC round-trip one block that is ALREADY in the rotated basis.
+ 
+     ``X_h``: ``(batch, H, L, d)`` where ``L`` is a multiple of the caller's block size for
+@@ -81,6 +83,11 @@ def _cptc_block_rotated(quantizer: TrellisQuantizer, X_h: torch.Tensor, block_me
+ 
+     ``external_mean``, when given, replaces the per-(batch, head, channel) mean of ``X_h``
+     with a caller-supplied mean.
++
++    ``gain`` / ``return_step`` (zero-bit decoder correction, sealkv/deccor.py; only
++    ``sealkv_hf.vllm_stream`` passes them, and only with SEALKV_DECCOR=1): the payload
++    reconstruction is divided by ``gain`` (the block mean is untouched), and with
++    ``return_step`` the per-row step ``std / 2`` is returned as well. Defaults: unchanged.
+     """
+     orig_dtype = X_h.dtype
+     Kbits = quantizer.config.K
+@@ -99,7 +106,9 @@ def _cptc_block_rotated(quantizer: TrellisQuantizer, X_h: torch.Tensor, block_me
+     sym = encode_symbols(quantizer, base)
+     cb = quantizer.codebook.to(base.device)
+     Xn_hat = dequantize(sym, cb, Kbits, quantizer.config.L).to(torch.float32).reshape_as(base)
+-    out = Xn_hat / sf
++    out = Xn_hat / sf if gain is None else Xn_hat / (sf * gain)
+     if block_mean:
+         out = out + mu_h
++    if return_step:
++        return out.to(orig_dtype), std / 2.0
+     return out.to(orig_dtype)
+diff --git a/sealkv_hf/vllm_stream.py b/sealkv_hf/vllm_stream.py
+index b20ec8c..af0fd31 100644
+--- a/sealkv_hf/vllm_stream.py
++++ b/sealkv_hf/vllm_stream.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # Copyright contributors to the vLLM project.
++# Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1.
+ #
+ # The rotation-only forward this module installs on Qwen3Attention/Qwen3MoeAttention
+ # (_make_rot_only_forward, below) is adapted from vLLM 0.16.0's
+@@ -37,6 +38,18 @@ _PREEMPT_KEYS_DROPPED = 0
+ # Count of model-level rotation-forward executions (proves the MODEL patch, not just the
+ # backend write patch, actually ran).
+ _ROT_FIRED = 0
++# Zero-bit decoder correction (SEALKV_DECCOR=1 only, sealkv/deccor.py): layer_name -> [num_blocks, block_size,
++# num_kv_heads] fp32 step^2 of the sealed K row in each cache slot (0 for BF16 rows), and counters.
++_S2: dict = {}
++_DC_STATS = {"attn_calls": 0, "k_blocks": 0}
++
++
++def _s2_for(ln, key_cache):
++    t = _S2.get(ln)
++    if t is None or t.shape != key_cache.shape[:3] or t.device != key_cache.device:
++        t = torch.zeros(key_cache.shape[:3], dtype=torch.float32, device=key_cache.device)
++        _S2[ln] = t
++    return t
+ 
+ 
+ def _purge_request_state(rid) -> int:
+@@ -205,6 +218,22 @@ def _install_vllm_block_streaming(k_quantizer, head_dim, block_size, block_mean,
+     reset_block_streaming_state()
+     _install_runner_reqid_patch()
+ 
++    # zero-bit decoder correction (sealkv/deccor.py), read once at install; off: nothing below changes
++    from sealkv import deccor as _deccor
++    dc_on = _deccor.enabled()
++    dc_gk = dc_gv = dc_gamma = None
++    if dc_on:
++        kb = int(k_quantizer.config.K)
++        vb = int(v_quantizer.config.K) if quant_v else None
++        for b_ in (kb, vb):
++            if b_ is not None and (b_ not in _deccor.G_K or b_ not in _deccor.GAMMA_K):
++                raise ValueError(f"SEALKV_DECCOR=1: no correction constants for {b_}-bit codes "
++                                 f"(have {sorted(_deccor.G_K)})")
++        dc_gk, dc_gamma = _deccor.G_K[kb], _deccor.GAMMA_K[kb]
++        dc_gv = _deccor.G_V[vb] if quant_v else None
++        print(f"[sealkv_hf.vllm_stream] SEALKV_DECCOR=1: g_K={dc_gk} gamma_K={dc_gamma} g_V={dc_gv} "
++              f"(eager corrected attention)", flush=True)
++
+     # ---- MODEL-LEVEL rotation-only patch: rotate Q and K post-RoPE, NO quant ----
+     def _make_rot_only_forward():
+         def rot_only_forward(self, positions, hidden_states):
+@@ -290,7 +319,16 @@ def _install_vllm_block_streaming(k_quantizer, head_dim, block_size, block_mean,
+                     page = cache[pid]
+                     sub = page[s_local:]
+                     x_rot = sub.permute(1, 0, 2).unsqueeze(0)
+-                    qdq = _cptc_block_rotated(quantizer, x_rot, block_mean, mean_fmt=mean_fmt)
++                    if dc_on:  # zero-bit decoder correction: payload / g, and the K step^2 for the logit term
++                        qdq, st = _cptc_block_rotated(quantizer, x_rot, block_mean, mean_fmt=mean_fmt,
++                                                      gain=dc_gk if role == "K" else dc_gv, return_step=True)
++                        if role == "K":
++                            s2buf = _s2_for(ln, cache)
++                            s2buf[pid, :s_local] = 0.0
++                            s2buf[pid, s_local:] = st.squeeze(0).squeeze(-1).t().float().pow(2)
++                            _DC_STATS["k_blocks"] += 1
++                    else:
++                        qdq = _cptc_block_rotated(quantizer, x_rot, block_mean, mean_fmt=mean_fmt)
+                     cache[pid][s_local:].copy_(qdq.squeeze(0).permute(1, 0, 2).to(page.dtype))
+                     _DONE.add(dkey)
+                 if n_complete > blk0:
+@@ -307,6 +345,10 @@ def _install_vllm_block_streaming(k_quantizer, head_dim, block_size, block_mean,
+             block_table = md.block_table
+             n_rows = seq_lens.shape[0]
+             ln = layer.layer_name
++            if dc_on:  # slots vLLM just (re)wrote hold BF16 rows: no logit term until they are sealed
++                s2flat = _s2_for(ln, kv_cache[0]).view(-1, kv_cache.shape[-2])
++                sm = slot_mapping[slot_mapping >= 0].long()
++                s2flat[sm] = 0.0
+             if len(_CUR_REQ_IDS) != n_rows:
+                 return
+             _stream_quant_cache(kv_cache[0], k_quantizer, "K", seq_lens, block_table, n_rows, ln)
+@@ -316,6 +358,57 @@ def _install_vllm_block_streaming(k_quantizer, head_dim, block_size, block_mean,
+         FlashAttentionImpl.do_kv_cache_update = patched_update
+         FlashAttentionImpl._bstream_write_patched = True
+ 
++    # ---- zero-bit decoder correction (SEALKV_DECCOR=1 only): attention with the per-key logit term
++    # -0.5 c^2 gamma ||q_h||^2 step_t^2 on sealed K rows (step_t = std_t / 2 of the row's residual, kept per
++    # cache slot in _S2), computed eagerly in fp32 over the paged cache, causal. Off: not installed.
++    if dc_on and not getattr(FlashAttentionImpl, "_bstream_dc_attn_patched", False):
++        orig_forward = FlashAttentionImpl.forward
++
++        def dc_forward(self, layer, query, key, value, kv_cache, attn_metadata, output=None,
++                       output_scale=None, output_block_scale=None):
++            md = attn_metadata
++            if md is None or output is None or getattr(md, "use_cascade", False):
++                return orig_forward(self, layer, query, key, value, kv_cache, attn_metadata, output,
++                                    output_scale, output_block_scale)
++            na = int(md.num_actual_tokens)
++            Hq, Hkv, D = self.num_heads, self.num_kv_heads, self.head_size
++            G = Hq // Hkv
++            c = float(self.scale)
++            kc, vc = kv_cache.unbind(0)
++            Bs = kc.shape[1]
++            s2buf = _s2_for(layer.layer_name, kc)
++            q = query[:na].reshape(na, Hq, D).float()
++            out = output[:na].view(na, Hq, D)
++            qsl = md.query_start_loc.tolist()
++            sls = md.seq_lens.tolist()
++            for i in range(len(qsl) - 1):
++                q0, q1 = qsl[i], qsl[i + 1]
++                nq = q1 - q0
++                if nq <= 0:
++                    continue
++                S = int(sls[i])
++                nb = -(-S // Bs)
++                blk = md.block_table[i, :nb].long()
++                K = kc[blk].reshape(nb * Bs, Hkv, D)[:S].float().repeat_interleave(G, dim=1)   # [S, Hq, D]
++                V = vc[blk].reshape(nb * Bs, Hkv, D)[:S].float().repeat_interleave(G, dim=1)
++                s2 = s2buf[blk].reshape(nb * Bs, Hkv)[:S].repeat_interleave(G, dim=1)          # [S, Hq]
++                kpos = torch.arange(S, device=q.device)
++                for c0 in range(0, nq, 256):
++                    c1 = min(nq, c0 + 256)
++                    qc = q[q0 + c0:q0 + c1]                                                    # [m, Hq, D]
++                    sc = torch.einsum("mhd,shd->hms", qc, K) * c
++                    a = 0.5 * c * c * dc_gamma * qc.pow(2).sum(-1)                             # [m, Hq]
++                    sc = sc - a.t().unsqueeze(-1) * s2.t().unsqueeze(1)                        # [Hq, m, S]
++                    qpos = S - nq + c0 + torch.arange(c1 - c0, device=q.device)
++                    sc = sc.masked_fill(kpos[None, None, :] > qpos[None, :, None], float("-inf"))
++                    p = torch.softmax(sc, dim=-1)
++                    out[q0 + c0:q0 + c1] = torch.einsum("hms,shd->mhd", p, V).to(out.dtype)
++            _DC_STATS["attn_calls"] += 1
++            return output
++
++        FlashAttentionImpl.forward = dc_forward
++        FlashAttentionImpl._bstream_dc_attn_patched = True
++
+ 
+ def reset_block_streaming_state() -> None:
+     """Clear quantization bookkeeping (call between independent runs)."""
+diff --git a/tests/test_deccor.py b/tests/test_deccor.py
+new file mode 100644
+index 0000000..f117963
+--- /dev/null
++++ b/tests/test_deccor.py
+@@ -0,0 +1,146 @@
++# Copyright 2026 KarLex AI, Inc. Licensed under the Apache License, Version 2.0.
++# Added file (not in SealKV commit 37c72bb1): tests of the zero-bit decoder correction (sealkv/deccor.py).
++"""Zero-bit decoder correction, switched on (run with ``SEALKV_DECCOR=1``; skipped otherwise).
++
++Decode kernels (K4V4, K4V2, K2V2): output against fp32 attention over the dequantized cache with
++``0.5 c^2 gamma_K g_K^2 ||q_h||^2 s_t^2`` subtracted from each sealed-key logit (``s_t`` = the stored K
++scale, ``c`` = sm_scale; dense head and ring untouched), at the suites' own tolerance (TOL = 5e-3 relative
++L2). A sensitivity case checks that the reference without the term fails that tolerance, so the term is
++really tested. Encoders: the stored scale is exactly ``bf16(std * fp32(1 / (2 g)))`` on the CUDA and the
++Python paths, and the codes equal those of the uncorrected encoder (the correction changes scales only).
++"""
++from __future__ import annotations
++
++import os
++
++import pytest
++import torch
++
++pytestmark = [pytest.mark.gpu,
++              pytest.mark.skipif(os.environ.get("SEALKV_DECCOR") != "1", reason="needs SEALKV_DECCOR=1")]
++
++from sealkv import codebook as cb_mod  # noqa: E402
++from sealkv import deccor  # noqa: E402
++from tests import _builders as tb  # noqa: E402
++from tests import test_kernel_k2v2 as t22  # noqa: E402
++from tests import test_kernel_k4v2 as t42  # noqa: E402
++from tests.reference.dense_attention import relerr  # noqa: E402
++
++DEV = "cuda"
++HEAD, TAIL, D = 128, 256, 128
++TOL = 5e-3  # the decode-kernel suites' tolerance (tests/_builders.TOL, test_kernel_k4v2/k2v2 TOL)
++KBITS = {"k4v4": 4, "k4v2": 4, "k2v2": 2}
++MODS = {"k4v4": tb, "k4v2": t42, "k2v2": t22}
++
++
++@pytest.fixture
++def CB():
++    return cb_mod.load_codebook().to(DEV).contiguous()
++
++
++def reference_corr(a, cb, mod, kbits, sm=D ** -0.5, term=True):
++    """fp32 attention with the per-sealed-key term, from the suites' own dequantization."""
++    kmid, vmid = mod.deq_middle(a, cb)
++    K = torch.cat([a["kh"].float(), kmid, a["kt"].float()], 2)
++    V = torch.cat([a["vh"].float(), vmid, a["vt"].float()], 2)
++    q = a["q"].float()
++    B, Hq, _ = q.shape
++    Hkv = K.shape[1]
++    G = Hq // Hkv
++    Kr, Vr = K.repeat_interleave(G, 1), V.repeat_interleave(G, 1)
++    s = torch.einsum("bhd,bhsd->bhs", q, Kr) * sm
++    if term:
++        SM = kmid.shape[2]
++        st = a["ks"].float().repeat_interleave(G, 1)  # [B, Hq, SM] stored scale (holds 1/g)
++        gam, g = deccor.GAMMA_K[kbits], deccor.G_K[kbits]
++        a_h = 0.5 * sm * sm * gam * g * g * q.pow(2).sum(-1)  # [B, Hq]
++        s[:, :, HEAD:HEAD + SM] -= a_h[:, :, None] * st.pow(2)
++    return torch.einsum("bhs,bhsd->bhd", torch.softmax(s, -1), Vr)
++
++
++def _build(name, cb, B, SM, seed, qscale, smul, Hq=32):
++    mod = MODS[name]
++    a = mod.build(cb, B, SM, Hq=Hq, seed=seed, qscale=qscale)
++    a["ks"] = (a["ks"].float() * smul).to(torch.bfloat16)  # larger steps, so the term is visible
++    return mod, a
++
++
++CASES = [  # (name, scale multiplier for the sensitivity-sized cases)
++    ("k4v4", 30.0), ("k4v2", 30.0), ("k2v2", 10.0)]
++
++
++@pytest.mark.parametrize("name,smul", CASES)
++@pytest.mark.parametrize("SM,B,Hq", [(32, 4, 32), (640, 2, 32), (2048, 2, 32), (2048, 1, 64), (16000, 1, 32)])
++@pytest.mark.parametrize("qscale,big", [(0.3, False), (1.0, True)])
++def test_decode_matches_corrected_reference(CB, name, smul, SM, B, Hq, qscale, big):
++    mod, a = _build(name, CB, B, SM, SM * 7 + B, qscale, smul if big else 1.0, Hq=Hq)
++    ref = reference_corr(a, CB, mod, KBITS[name])
++    for bal in (False, True):
++        e = relerr(mod.run(a, CB, balanced=bal), ref)
++        assert e < TOL, f"{name} SM={SM} B={B} Hq={Hq} balanced={bal}: rel-err {e:.3e}"
++
++
++# Sensitivity sizes: the 4-bit term (gamma 0.0206) needs larger steps to show at TOL. Measured for
++# 4-bit keys: e_off 0.0028 / 0.0046 / 0.0068 / 0.0118 at x30 / x45 / x60 / x90, e_on 0.0017.
++SENS = [("k4v4", 90.0), ("k4v2", 90.0), ("k2v2", 10.0)]
++
++
++@pytest.mark.parametrize("name,smul", SENS)
++def test_reference_without_term_fails(CB, name, smul):
++    """Sensitivity: at the sensitivity sizes the uncorrected reference is outside TOL of the kernel."""
++    mod, a = _build(name, CB, 2, 2048, 11, 1.0, smul)
++    out = mod.run(a, CB)
++    e_on = relerr(out, reference_corr(a, CB, mod, KBITS[name]))
++    e_off = relerr(out, reference_corr(a, CB, mod, KBITS[name], term=False))
++    assert e_on < TOL and e_off > TOL, (e_on, e_off)
++
++
++def _rows(R, seed):
++    g = torch.Generator("cpu").manual_seed(seed)
++    return (torch.randn(R, 128, generator=g) * (0.2 + torch.rand(R, 1, generator=g) * 3)).to(DEV)
++
++
++def test_cuda_encoder_scales_k4(CB):
++    from sealkv.kernels import encoders
++    x = _rows(512, 3).contiguous()
++    std = x.std(dim=-1, unbiased=False).clamp_min(1e-12)
++    cb16, cbw = encoders.codebook(CB)
++    codes = torch.empty(512, 16, dtype=torch.int32, device=DEV)
++    sc = torch.empty(512, dtype=torch.bfloat16, device=DEV)
++    encoders.module().seal_encode_into(x, std, cb16, cbw, codes, sc, 512, 512, 4, 16, 64)
++    assert torch.equal(sc, (std * deccor.inv2g_k(4)).to(torch.bfloat16))
++    # fused K+V launch: K rows use g_K, V rows g_V
++    kc, vc = torch.empty_like(codes[:256]), torch.empty_like(codes[:256])
++    ks, vs = torch.empty_like(sc[:256]), torch.empty_like(sc[:256])
++    encoders.seal_encode_kv(x, std, CB, kc, ks, vc, vs, 256, 256)
++    assert torch.equal(ks, (std[:256] * deccor.inv2g_k(4)).to(torch.bfloat16))
++    assert torch.equal(vs, (std[256:] * deccor.inv2g_v(4)).to(torch.bfloat16))
++
++
++@pytest.mark.parametrize("layout", [0, 1])
++def test_cuda_encoder_scales_2bit(CB, layout):
++    from sealkv.kernels import encoders
++    x = _rows(512, 4 + layout).contiguous()
++    std = x.std(dim=-1, unbiased=False).clamp_min(1e-12)
++    codes = torch.empty(512, 8, dtype=torch.int32, device=DEV)
++    sc = torch.empty(512, dtype=torch.bfloat16, device=DEV)
++    encoders.seal2_encode_into(x, std, CB, codes, sc, 512, 512, layout)
++    inv = deccor.inv2g_k(2) if layout == 0 else deccor.inv2g_v(2)
++    assert torch.equal(sc, (std * inv).to(torch.bfloat16))
++
++
++def test_python_encoders_scale(CB):
++    from sealkv import codec3, trellis
++    x = _rows(64, 7)
++    std = x.std(dim=-1, unbiased=False).clamp_min(1e-12)
++    for K, fn in ((4, lambda v: trellis.encode_residual_k4(v, CB)), (2, lambda v: codec3.encode_residual_k2(v, CB))):
++        _, sc = fn(x)
++        assert torch.equal(sc, (std * deccor.inv2g_k(K)).to(torch.bfloat16)), K
++    _, sc = codec3.encode_symbols_2bit(x, CB)
++    assert torch.equal(sc, (std * deccor.inv2g_k(2)).to(torch.bfloat16))
++
++
++def test_extension_names_are_separate():
++    from sealkv.kernels import k2v2
++    m = k2v2.module()
++    assert "deccor" in os.path.basename(getattr(m, "__file__", "")), getattr(m, "__file__", "")

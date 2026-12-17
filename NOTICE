@@ -1,0 +1,25 @@
+Bias-Matched Decoding (BMD) for low-bit KV caches
+Copyright 2026 KarLex AI, Inc.
+
+KarLex AI, Inc. is the author of the BMD changes and of the code in eval/ and constants/. That code is licensed under
+the Apache License, Version 2.0; see LICENSE.
+
+Upstream: SealKV
+  Repository: https://github.com/Dao-AILab/sealkv-kv-quant-inference (Dao-AILab)
+  Commit:     37c72bb1e083e428bd14526ec6256a4110ba7875
+  License:    Apache License, Version 2.0
+  Copyright 2026 The SealKV Authors
+
+patch/sealkv_bmd.diff modifies SealKV at that commit. Each of the 14 modified SealKV source files carries the line
+"Modified by KarLex AI, Inc., 2026: bias-matched decoding (SEALKV_DECCOR), from SealKV 37c72bb1." near its top:
+  sealkv/codec3.py, sealkv/trellis.py, sealkv/kernels/_build.py, sealkv/kernels/encoders.py, sealkv/kernels/k4v4.py,
+  sealkv/kernels/k4v2.py, sealkv/kernels/k2v2.py, sealkv/csrc/encode_k4.cu, sealkv/csrc/encode_2bit.cu,
+  sealkv/csrc/k4v4_decode.cu, sealkv/csrc/k4v2_decode.cu, sealkv/csrc/k2v2_decode.cu, sealkv_hf/block_codec.py,
+  sealkv_hf/vllm_stream.py.
+The diff adds three files written by KarLex AI, Inc.: sealkv/deccor.py, tests/test_deccor.py and
+scripts/deccor_offident.py. It also appends a statement of these changes to SealKV's own NOTICE file.
+sealkv_hf/vllm_stream.py carries the vLLM project's Apache-2.0 header ("Copyright contributors to the vLLM project")
+in the SealKV tree, and that header is kept.
+
+eval/sealkv_kl_bmd.py imports SealKV (its benchmarks/kld harness, arms and codec modules) from a separate SealKV
+checkout at run time. It does not copy SealKV code.
